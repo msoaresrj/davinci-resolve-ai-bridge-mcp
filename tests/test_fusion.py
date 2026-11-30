@@ -339,5 +339,91 @@ class FusionSyncTests(unittest.TestCase):
         self.assertEqual(edit.at(299), 149)
 
 
+class FusionInspectTests(unittest.TestCase):
+    """inspect_fusion reads links from outputs: few Lua RPCs, nothing lost."""
+    make = FusionChainTests.make
+
+    def test_links_come_from_outputs_without_scanning_inputs(self):
+        op, comp, item = self.make()
+        op._op_apply_blur_effect({"item_id": item, "mask_name": "face", "width": 0.3, "height": 0.3})
+        op._op_animate_zoom({"item_id": item, "end_zoom": 1.2})
+        # Animation modifiers are wired by generated Lua (lupa only); add one directly.
+        comp.FindTool("AIBridgeZoom").AddModifier("Center", "XYPath")
+        with patch.object(Tool, "GetInputList", autospec=True, return_value={}) as scan:
+            result = op._op_inspect_fusion({"item_id": item})
+        scan.assert_not_called()
+        tools = result["tools"]
+        self.assertEqual(tools["MediaOut1"]["connected_inputs"], [{"id": "Input", "connected_to": "AIBridgeZoom"}])
+        # The mask link is made by generated Lua, which only runs here with lupa.
+        self.assertIn({"id": "Input", "connected_to": "MediaIn1"}, tools["AIBridgeBlur_face"]["connected_inputs"])
+        self.assertEqual(tools["AIBridgeBlur_face"]["bridge_stage"], "blur:face")
+        zoom = {link["id"]: link["connected_to"] for link in tools["AIBridgeZoom"]["connected_inputs"]}
+        self.assertEqual(zoom["Input"], "AIBridgeBlur_face")
+        self.assertTrue(zoom["Center"].startswith("XYPath"))  # animation links stay visible
+        self.assertEqual(tools["AIBridgeZoom"]["bridge_stage"], "zoom")
+        self.assertEqual(tools["AIBridgeZoom"]["reg_id"], "Transform")
+        self.assertEqual(result["bridge_chain"], {"source": "MediaIn1", "stages_before_media_out": ["blur:face", "zoom"]})
+        self.assertNotIn("note", result)
+
+    def test_unlisted_outputs_are_reported_not_rescanned(self):
+        op, comp, item = self.make(user_nodes=("Glow",))
+        with patch.object(Tool, "GetOutputList", autospec=True, return_value=None), \
+                patch.object(Tool, "GetInputList", autospec=True, return_value={}) as scan:
+            result = op._op_inspect_fusion({"item_id": item})
+        scan.assert_not_called()
+        self.assertIn("Glow1", result["note"])
+        self.assertEqual(result["tools"]["MediaOut1"]["connected_inputs"], [])
+        self.assertEqual(result["bridge_chain"]["source"], "Glow1")  # the chain walk does not need the listing
+
+
+class SnapshotDefaultCompTests(unittest.TestCase):
+    """A comp left by a Fusion page visit is not copied by DuplicateTimeline."""
+
+    def make(self, comp):
+        clip = Clip(0, 100)
+        clip.fusion = comp
+        project = Project([clip])
+        original = project.current
+        duplicate = original.DuplicateTimeline
+
+        def drop_fusion(name):  # Resolve's DuplicateTimeline skips default comps
+            copy = duplicate(name)
+            for cloned in copy.clips:
+                cloned.fusion = None
+            return copy
+
+        patcher = patch.object(original, "DuplicateTimeline", side_effect=drop_fusion)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return ResolveOperations(lambda: Resolve(project)), project, original
+
+    def test_default_comp_does_not_fail_preview(self):
+        comp = Comp()
+        comp.AddTool("AudioDisplay")
+        op, project, original = self.make(comp)
+        result = op._op_preview_timeline({})
+        comparison = op._op_compare_timelines({"original": result["original"]["id"], "preview": result["preview"]["id"]})
+        self.assertTrue(comparison["structurally_equal"], comparison)
+
+    def test_comp_with_own_nodes_still_counts_and_names_the_leftover_copy(self):
+        op, project, original = self.make(Comp(user_nodes=("Glow",)))
+        with self.assertRaisesRegex(OperationError, "did not match.*was left in the project") as raised:
+            op._op_preview_timeline({})
+        leftover = project.timelines[-1]
+        self.assertIsNot(leftover, original)
+        self.assertIn(leftover.GetUniqueId(), str(raised.exception))
+        self.assertIs(project.current, original)
+
+    def test_unreadable_comp_counts_as_own(self):
+        from bridge.operations import _own_fusion_count
+        clip = Clip(0, 100)
+        clip.fusion = Comp()
+        self.assertEqual(_own_fusion_count(clip), 0)
+        with patch.object(Comp, "GetToolList", autospec=True, return_value=None):
+            self.assertEqual(_own_fusion_count(clip), 1)
+        clip.fusion = None
+        self.assertEqual(_own_fusion_count(clip), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

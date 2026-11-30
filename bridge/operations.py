@@ -224,6 +224,9 @@ FUSION_ROLE_KEY = "ResolveAIBridgeRole"
 FUSION_LUA_KEY = "ResolveAIBridgeLua"
 FUSION_STAGE_ORDER = ("blur", "spotlight", "zoom", "saturation", "color_fx", "speed")
 FUSION_MODIFIER_IDS = frozenset({"BezierSpline", "XYPath", "PolyPath", "CubicSpline", "LUTBezier", "Path"})
+# Resolve adds a comp made of only these tools when a user merely visits the
+# Fusion page. DuplicateTimeline does not copy such a comp.
+FUSION_DEFAULT_TOOL_IDS = frozenset({"MediaIn", "MediaOut", "AudioDisplay"})
 # Names created before stages were tagged: prefix -> (stage kind, role).
 LEGACY_FUSION_PREFIXES = (
     ("AIBridgeBlur_", "blur", "main"),
@@ -274,6 +277,25 @@ def _fusion_name(tool):
         return str(tool.Name)
     except Exception:
         return str(call(tool, "GetAttrs", "", "TOOLS_Name") or "")
+
+
+def _own_fusion_count(item):
+    """Fusion comps on ``item`` that hold more than Resolve's default tools.
+
+    Snapshots compare this instead of GetFusionCompCount, because a timeline
+    copy drops default comps. A comp whose tools cannot be read still counts.
+    """
+    own = 0
+    for index in range(1, int(call(item, "GetFusionCompCount", 0) or 0) + 1):
+        comp = call(item, "GetFusionCompByIndex", None, index)
+        tools = call(comp, "GetToolList", None, False) if comp is not None else None
+        if tools is None:
+            own += 1
+            continue
+        tools = tools.values() if isinstance(tools, dict) else tools
+        if any(call(tool, "GetAttrs", None, "TOOLS_RegID") not in FUSION_DEFAULT_TOOL_IDS for tool in tools):
+            own += 1
+    return own
 
 
 def _fusion_tools(comp):
@@ -2581,20 +2603,31 @@ class ResolveOperations:
         if comp is None:
             return {"item": info["id"], "has_fusion": False, "tools": {}, "bridge_stages": {}}
         attrs = {key: call(comp, "GetAttrs", None, "COMPN_" + key) for key in ("GlobalStart", "GlobalEnd", "RenderStart", "RenderEnd")}
-        tools = {}
+        # Read links from each tool's few outputs, not from every input: tools
+        # have dozens of inputs and each costs Lua RPCs (Transform alone timed
+        # out the 30 s deadline in Resolve 21.2 Free). Output->input lists only
+        # real connections, image and animation alike.
+        tools, stages, unreadable = {}, {}, []
         for tool in _fusion_tools(comp):
-            inputs = []
-            listed = call(tool, "GetInputList", None) or {}
-            for inp in (listed.values() if isinstance(listed, dict) else listed):
-                connected = call(inp, "GetConnectedOutput", None)
-                source = call(connected, "GetTool", None) if connected is not None else None
-                if source is not None:
-                    inputs.append({"id": str(call(inp, "GetAttrs", "", "INPS_ID")), "connected_to": _fusion_name(source)})
+            name = _fusion_name(tool)
             owned = _fusion_role(tool)
-            tools[_fusion_name(tool)] = {"reg_id": call(tool, "GetAttrs", None, "TOOLS_RegID"),
-                                         "connected_inputs": inputs,
-                                         "bridge_stage": owned[0] if owned else None}
-        stages = _fusion_stages(comp)
+            if owned:
+                stages.setdefault(owned[0], {})[owned[1]] = tool
+            entry = tools.setdefault(name, {"connected_inputs": []})
+            entry.update(reg_id=call(tool, "GetAttrs", None, "TOOLS_RegID"), bridge_stage=owned[0] if owned else None)
+            outputs = call(tool, "GetOutputList", None)
+            if outputs is None:
+                unreadable.append(name)
+                continue
+            for output in (outputs.values() if isinstance(outputs, dict) else outputs):
+                linked = call(output, "GetConnectedInputs", None) or {}
+                for inp in (linked.values() if isinstance(linked, dict) else linked):
+                    target = call(inp, "GetTool", None)
+                    if target is not None:
+                        tools.setdefault(_fusion_name(target), {"connected_inputs": []})["connected_inputs"].append(
+                            {"id": str(call(inp, "GetAttrs", "", "INPS_ID")), "connected_to": name})
+        for entry in tools.values():
+            entry["connected_inputs"].sort(key=lambda link: link["id"])
         media_out = _fusion_endpoint(comp, "MediaOut")
         chain = None
         if media_out is not None:
@@ -2603,9 +2636,13 @@ class ResolveOperations:
                 chain = {"source": _output_name(source), "stages_before_media_out": list(reversed(keys))}
             except OperationError as exc:
                 chain = {"error": str(exc)}
-        return {"item": info["id"], "has_fusion": True, "comp": attrs, "tools": tools,
-                "bridge_stages": {key: {role: _fusion_name(node) for role, node in nodes.items()} for key, nodes in stages.items()},
-                "bridge_chain": chain}
+        result = {"item": info["id"], "has_fusion": True, "comp": attrs, "tools": tools,
+                  "bridge_stages": {key: {role: _fusion_name(node) for role, node in nodes.items()} for key, nodes in stages.items()},
+                  "bridge_chain": chain}
+        if unreadable:
+            result["note"] = ("Resolve did not list the outputs of %s; their links are missing from connected_inputs. "
+                              "Check them on the Fusion page." % ", ".join(sorted(unreadable)))
+        return result
 
     def _op_delete_clips(self, params):
         ids = params.get("item_ids") or []
@@ -3184,7 +3221,7 @@ class ResolveOperations:
                     info["source_start"] = call(item, "GetSourceStartFrame", None)
                     info["source_end"] = call(item, "GetSourceEndFrame", None)
                     info["properties"] = plain(call(item, "GetProperty", {}) or {})
-                    info["fusion_count"] = call(item, "GetFusionCompCount", 0)
+                    info["fusion_count"] = _own_fusion_count(item)
                     clips.append(info)
                 tracks.append({"type": kind, "index": index, "name": call(timeline, "GetTrackName", "", kind, index),
                                "enabled": call(timeline, "GetIsTrackEnabled", None, kind, index) if include_track_state else None,
@@ -3237,6 +3274,12 @@ class ResolveOperations:
             target = duplicate if open_duplicate else original
             if not self._activate_timeline(project, target):
                 raise OperationError("Could not open the requested timeline after duplication.")
+        except OperationError as exc:
+            call(project, "SetCurrentTimeline", False, original)
+            # The copy exists in the project; name it so it can be reviewed or removed.
+            leftover = self._timeline_identity(duplicate)
+            raise OperationError("%s The copy '%s' (id %s) was left in the project; it was not deleted."
+                                 % (exc, leftover["name"], leftover["id"])) from exc
         except Exception:
             call(project, "SetCurrentTimeline", False, original)
             raise

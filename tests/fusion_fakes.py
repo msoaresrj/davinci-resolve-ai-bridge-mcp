@@ -53,6 +53,7 @@ INPUTS = {
     "TimeSpeed": ("Input", "Speed"),
     "XYPath": ("X", "Y"),
     "BezierSpline": (),
+    "AudioDisplay": (),
 }
 DEFAULTS = {"Size": 1.0, "Center": (0.5, 0.5), "Gain": 1.0, "Saturation": 1.0, "Width": 0.5, "Height": 0.5}
 
@@ -63,6 +64,10 @@ class Output:
 
     def GetTool(self):
         return self.tool
+
+    def GetConnectedInputs(self):
+        linked = [inp for tool in self.tool.comp.tools for inp in tool.inputs.values() if inp.source is self]
+        return {i + 1: inp for i, inp in enumerate(linked)}
 
 
 class Input:
@@ -75,6 +80,9 @@ class Input:
 
     def GetConnectedOutput(self):
         return self.source
+
+    def GetTool(self):
+        return self.tool
 
     def ConnectTo(self, target):
         self.source = target.main_output if isinstance(target, Tool) else target
@@ -135,6 +143,9 @@ class Tool:
 
     def GetInputList(self):
         return {i + 1: inp for i, inp in enumerate(self.inputs.values())}
+
+    def GetOutputList(self):
+        return {1: self.main_output}
 
     def ConnectInput(self, name, target):
         inp = self.inputs.get(name)

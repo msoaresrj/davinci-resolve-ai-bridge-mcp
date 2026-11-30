@@ -192,6 +192,14 @@ Resolve re-reads a clip's Fusion comp into the timeline only after a Fusion undo
 
 A clip's comp runs at the source frame rate. Effect frames are timeline offsets, so the bridge maps them onto the comp's frame range (`fusion_frame_scale` in the result; 0.5 for a 30 fps clip on a 60 fps timeline). Versions before this fix wrote timeline offsets straight into the comp.
 
+## inspect_fusion times out over the Lua transport
+
+Each Resolve call over the Lua transport is a separate round trip. Older versions asked every input of every node for its connection and ran past the 30 s deadline on an ordinary zoom + blur comp. This fork reads links from each node's outputs instead. If Resolve does not list a node's outputs, the result's `note` names the node and its links are left out rather than rescanned.
+
+## preview_timeline reports that the duplicate did not match
+
+Visiting the Fusion page adds a default comp (MediaIn, MediaOut, AudioDisplay) to the clip under the playhead, and `DuplicateTimeline` does not copy it. This fork ignores such comps when it compares timelines. A comp with any other node still counts. If the check fails for another reason, the error names the copy that was left in the project, so it can be reviewed or deleted.
+
 ## A Fusion effect replaced another, or a blur did nothing
 
 Before 1.13.0, each Fusion effect rewired the clip on its own: a new zoom could cut out a blur, a spotlight could cut out a zoom, and a blur with the default name was never connected. Apply any one effect again with 1.13.0 or later: the bridge reconnects every bridge effect it finds (including ones named `AIBridge...` by older versions) in one chain, without moving your own nodes. Check the result with `inspect_fusion`.

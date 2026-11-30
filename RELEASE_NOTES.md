@@ -9,6 +9,8 @@
 - Fix: Fusion effects reported `verified` but did not show on the Edit page or in renders until the Fusion page was touched. Every bridge Fusion edit now runs inside `StartUndo`/`EndUndo`, the event Resolve waits for before re-reading a clip's comp (seen on Free 21.2, Windows).
 - Fix: effect frames on clips whose rate differs from the timeline (e.g. 30 fps on 60 fps) landed past the comp's end, stretching the effect. Timeline offsets are now mapped onto the comp range; results report `fusion_frame_scale`.
 - Fix: bridge splines named after their node (`AIBridgeBlur_<tag><Input>`) were taken for legacy stages and blocked the chain rebuild.
+- Fix: `inspect_fusion` timed out (30 s) over the Lua transport because it asked every input of every node for its connection (978 RPCs for a zoom + masked blur comp). It now reads links from each node's outputs (about 200 RPCs, 6.5 s in Resolve 21.2 Free) with the same result, animation links included.
+- Fix: `preview_timeline` failed on a timeline whose clip held the default comp Resolve adds when the Fusion page is visited (only MediaIn, MediaOut, AudioDisplay), because `DuplicateTimeline` does not copy it. Snapshots now count only comps with other nodes in `fusion_count`, and a failed check names the copy left in the project.
 
 # Release Notes
 
