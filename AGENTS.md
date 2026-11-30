@@ -42,3 +42,13 @@ Run the doctor check after changes. Keep README.md and documentation in agreemen
 - Do not overwrite malformed client configs. Back up valid configs before atomic merges.
 - Run `python3 -m unittest discover -s tests -v` and `node tools/check-package.mjs` for relevant changes, plus the doctor after installation.
 - Follow docs/RELEASING.md when publishing is explicitly requested. Do not choose a release tag/version on behalf of a maintainer who is handling that separately.
+
+## Hardening rules (fork)
+
+Read docs/HARDENING.md before changing the installer, `agent/lua/rpc.lua` or `bridge/policy.py`.
+
+- No remote bootstrap (`curl | bash`, `irm | iex`, npx, Smithery). Install only from a local clone.
+- Dependencies come only from the hash-pinned locks (`--require-hashes --only-binary=:all:`). Regenerate them on purpose and review the diff.
+- The default install changes nothing outside the runtime and Resolve's Scripts menu. Global client, skill and PATH changes stay behind `--configure-clients`.
+- New path parameters must be added to `bridge/policy.py:PATH_PARAMS`.
+- New generated Fusion Lua shapes must be added to the `rpc.lua` grammar deliberately. Never widen the Execute environment or remove `DENIED_METHODS` entries without review.

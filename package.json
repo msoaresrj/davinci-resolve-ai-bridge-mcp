@@ -15,16 +15,13 @@
     "skills",
     "tools",
     "install.py",
-    "install.sh",
-    "install.ps1",
     "README.md",
     "LICENSE",
-    "requirements.txt"
+    "requirements.txt",
+    "requirements.lock",
+    "requirements-ffmpeg.lock"
   ],
   "scripts": {
-    "dev": "vite",
-    "build": "vite build",
-    "preview": "vite preview",
     "test": "python3 -m unittest discover -s tests -v"
   },
   "keywords": [
@@ -41,26 +38,11 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/flamexnreal/davinci-resolve-ai-bridge-mcp.git"
+    "url": "git+https://github.com/msoaresrj/davinci-resolve-ai-bridge-mcp.git"
   },
   "bugs": {
-    "url": "https://github.com/flamexnreal/davinci-resolve-ai-bridge-mcp/issues"
+    "url": "https://github.com/msoaresrj/davinci-resolve-ai-bridge-mcp/issues"
   },
-  "homepage": "https://github.com/flamexnreal/davinci-resolve-ai-bridge-mcp#readme",
-  "devDependencies": {
-    "@tailwindcss/vite": "4.1.17",
-    "@types/node": "22.19.17",
-    "@types/react": "19.2.7",
-    "@types/react-dom": "19.2.3",
-    "@vitejs/plugin-react": "5.1.1",
-    "tailwindcss": "4.1.17",
-    "typescript": "5.9.3",
-    "vite": "7.3.7",
-    "vite-plugin-singlefile": "2.3.0",
-    "clsx": "2.1.1",
-    "framer-motion": "^12.42.2",
-    "react": "19.2.6",
-    "react-dom": "19.2.6",
-    "tailwind-merge": "3.4.0"
-  }
+  "homepage": "https://github.com/msoaresrj/davinci-resolve-ai-bridge-mcp#readme",
+  "private": true
 }

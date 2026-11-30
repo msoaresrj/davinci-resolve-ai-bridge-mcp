@@ -24,7 +24,7 @@ Set ``RESOLVE_AI_BRIDGE_MODE`` to ``direct``, ``console``, ``lua`` or ``auto``
 import os
 import time
 
-from bridge import client, direct, lua_transport
+from bridge import client, direct, lua_transport, policy
 from bridge.operations import OperationError, ResolveOperations
 
 
@@ -103,6 +103,10 @@ def describe():
 
 def call(operation, params=None, timeout=30.0):
     """Run one operation over whichever transport is available."""
+    try:
+        policy.check(operation, params or {})
+    except policy.PathNotAllowed as exc:
+        raise client.BridgeCallError(str(exc)) from exc
     selected_mode = mode()
     lua = lua_transport.probe() if selected_mode in ("auto", "lua") else {}
     if lua.get("connected"):

@@ -1,11 +1,12 @@
 # DaVinci Resolve AI Bridge MCP
 
-<img width="768" alt="Resolve AI Bridge demo" src="https://raw.githubusercontent.com/flamexnreal/davinci-resolve-ai-bridge-mcp/main/assets/demo.gif" />
+<img width="768" alt="Resolve AI Bridge demo" src="assets/demo.gif" />
 
-[![npm version](https://img.shields.io/npm/v/davinci-resolve-ai-bridge-mcp.svg)](https://www.npmjs.com/package/davinci-resolve-ai-bridge-mcp)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![DaVinci Resolve Free & Studio](https://img.shields.io/badge/DaVinci%20Resolve-Free%20%26%20Studio-brightgreen.svg)](https://www.blackmagicdesign.com/products/davinciresolve)
+
+> **Hardened fork** of [flamexnreal/davinci-resolve-ai-bridge-mcp](https://github.com/flamexnreal/davinci-resolve-ai-bridge-mcp) v1.14.5. Same MCP tools; safer install and runtime. See [docs/HARDENING.md](docs/HARDENING.md).
 
 Let your AI assistant help with the edit. Resolve AI Bridge connects Claude, Codex, Cursor, Antigravity, and other MCP-compatible assistants to the project open in **DaVinci Resolve Free or Studio**.
 
@@ -22,7 +23,7 @@ available on older Python-enabled Free builds and Studio. See
 
 - **Works with current Resolve Free.** Lua editing is verified on macOS Free 21.1.2.10; the older Python worker is verified on Free 21.0.3.7. Studio-only effects stay Studio-only.
 - **One click to start.** Choose **Start AI Bridge (Lua)** on current Free, or **Start AI Bridge** on Python-enabled builds. Your AI gets the existing editing tools.
-- **A small, local runtime.** No remote bridge server or manually entered token. Website dependencies stay out of the CLI package; FFmpeg and Remotion are optional.
+- **A small, local runtime.** No remote bridge server or manually entered token. FFmpeg and Remotion are optional.
 - **Keep your tokens for the edit.** The launcher starts locally, without an AI request or extra startup tools.
 
 > ⭐ Finding it useful? Give the bridge a star—it helps other editors find it.
@@ -31,37 +32,19 @@ available on older Python-enabled Free builds and Studio. See
 
 ## Quick setup
 
-You'll need **Python 3.10+** ([download](https://www.python.org/downloads/)).
-
-### Option A: Run directly with npx (Recommended for Node / npm users)
+You'll need **Python 3.10+** ([download](https://www.python.org/downloads/)) and a local clone of this fork:
 
 ```bash
-npx davinci-resolve-ai-bridge-mcp
+git clone https://github.com/msoaresrj/davinci-resolve-ai-bridge-mcp.git
+cd davinci-resolve-ai-bridge-mcp
+python3 install.py            # Windows: py install.py
 ```
 
-### Option B: One-line shell install
+There is no `curl | bash`, `irm | iex`, npx or Smithery route in this fork: install only from a clone you can inspect. Dependencies come from `requirements.lock` and are installed with `--require-hashes --only-binary=:all:` (exact versions, verified SHA-256, no build scripts).
 
-**macOS / Linux** (run in Terminal):
+The installer sets up `~/.resolve-ai-bridge` (owner-only ACL on Windows), a private Python environment, the Resolve menu entries and a runtime copy of the editing skill. **By default it changes nothing else**: no AI client configuration, no user-wide skill folders, no PATH launcher. Register the server yourself with the generated `mcp-config.json` / `claude-command.txt`, preferably at project scope. `--configure-clients` restores the upstream behavior (merge into every detected client's user-wide config, with backups).
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/flamexnreal/davinci-resolve-ai-bridge-mcp/main/install.sh | bash
-```
-
-**Windows** (run in PowerShell):
-
-```powershell
-irm https://raw.githubusercontent.com/flamexnreal/davinci-resolve-ai-bridge-mcp/main/install.ps1 | iex
-```
-
-Both scripts download the latest published release (the tag pinned in the script), not unreleased work on `main`.
-
-From a downloaded/cloned repository, run `python3 install.py --with-ffmpeg` (Windows: `py install.py --with-ffmpeg`), or use `install-macos.command` / `install-windows.bat` for the base install.
-
-Node/npm is only needed for the npm installer and optional website/motion-graphics development.
-
-The installer sets up `~/.resolve-ai-bridge`, a private Python environment, the Resolve menu entries, editing skills, and detected supported AI clients. Valid client configs are backed up and merged; invalid configs are left unchanged with a diagnostic. Antigravity and other clients can use the generated `mcp-config.json` manually.
-
-Wait for **INSTALL COMPLETE**, then reopen Resolve. If setup stops after downloading, see [installer troubleshooting](docs/TROUBLESHOOTING.md#the-one-line-installer-downloads-but-stops).
+Wait for **INSTALL COMPLETE**, then reopen Resolve.
 
 <br>
 
@@ -71,10 +54,10 @@ Wait for **INSTALL COMPLETE**, then reopen Resolve. If setup stops after downloa
 For Free-compatible source frame capture and efficient audio decoding, also install the optional private FFmpeg binary:
 
 ```bash
-npx davinci-resolve-ai-bridge-mcp --with-ffmpeg
+python3 install.py --with-ffmpeg
 ```
 
-This optional download stays in the bridge's private Python environment. It is not a Studio dependency. An existing `ffmpeg` on PATH also works; macOS `afconvert` supports audio extraction without FFmpeg.
+This optional, hash-pinned download (`requirements-ffmpeg.lock`) stays in the bridge's private Python environment. It is not a Studio dependency. An existing `ffmpeg` on PATH also works; macOS `afconvert` supports audio extraction without FFmpeg.
 
 </details>
 
@@ -254,24 +237,11 @@ For lengthy source analysis, the optional Codex server setting `tool_timeout_sec
 <br>
 
 <details>
-<summary>Other clients, npm server mode, and generated commands</summary>
+<summary>Other clients and generated commands</summary>
 
 Use the absolute-path server entry generated at `~/.resolve-ai-bridge/mcp-config.json`. The installer also writes `claude-command.txt` and `codex-command.txt` there.
 
-For clients that support npm commands, **install first**, then start the server with the explicit `--serve` mode:
-
-```json
-{
-  "mcpServers": {
-    "resolve-ai-bridge": {
-      "command": "npx",
-      "args": ["-y", "davinci-resolve-ai-bridge-mcp", "--serve"]
-    }
-  }
-}
-```
-
-`npx davinci-resolve-ai-bridge-mcp` without `--serve` is the **installer**, not an MCP stdio process. Prefer the generated absolute Python command for predictable offline startup. The installer-created `resolve-ai-bridge` launcher starts the server directly; npm's executable with the same name requires `--serve`.
+This fork does not publish to npm. `bin/cli.js --serve` still starts an installed runtime from a clone (`node bin/cli.js --serve`).
 
 No token is needed in the client configuration. The server and Console worker share a local token file automatically.
 
@@ -318,20 +288,14 @@ Before updating, stop the Console worker and MCP clients. The installer builds a
 <summary>Development and verification</summary>
 
 ```bash
-python3 -m pip install -r requirements.txt
+python3 -m pip install --require-hashes --only-binary=:all: --no-deps -r requirements.lock
+python3 -m pip install lupa   # optional: Lua 5.1/LuaJIT tests
 python3 -m unittest discover -s tests -v
 node tools/check-package.mjs
 python3 tools/doctor.py
 ```
 
-Website development dependencies are separate from the published CLI's runtime dependencies:
-
-```bash
-npm ci
-npm run build
-```
-
-The package check creates and inspects a temporary npm tarball; it does not publish. GitHub Actions runs the suite, package check, website build and dependency audit on Linux, macOS and Windows. Install optional `lupa` (`python3 -m pip install lupa`) to run the Fusion Lua tests too. Maintainers: see [release instructions](docs/RELEASING.md).
+The package check creates and inspects a temporary npm tarball; it does not publish. GitHub Actions runs the suite and package check on Linux, macOS and Windows. Install optional `lupa` (`python3 -m pip install lupa`) to run the Fusion Lua tests too. Maintainers: see [release instructions](docs/RELEASING.md).
 
 </details>
 

@@ -24,13 +24,17 @@ For a new custom runtime, choose an empty directory. Setup and uninstall refuse
 to replace or remove a directory they do not recognize as a bridge installation.
 See [compatibility evidence](COMPATIBILITY.md) for measured scope and limitations.
 
-## The One-Line Installer Downloads but Stops
+## Installation fails
 
-Older shell installers expected the repository's previous folder name. Rerun the current [one-line install command](../README.md#option-b-one-line-shell-install); it now finds the extracted project by its `install.py` file. Download progress alone does not mean installation finished—wait for **INSTALL COMPLETE**.
+This fork installs only from a local clone: `python3 install.py` (Windows: `py install.py` or `install-windows.bat`). Install **Python 3.10+** first. A pip `THESE PACKAGES DO NOT MATCH THE HASHES` error means a downloaded file differs from the reviewed `requirements.lock`: stop and investigate, do not bypass it. After setup, fully quit and reopen Resolve, then check **Workspace > Scripts > Resolve AI Bridge**, including **Utility**.
 
-On Windows, install **Python 3.10+**, reopen PowerShell, and retry. You can also double-click `install-windows.bat` in a complete downloaded project folder. Keeping that folder on D: is fine; the installer puts the menu scripts in Resolve's per-user script folder. After setup, fully quit and reopen Resolve and check **Workspace > Scripts > Resolve AI Bridge**, including **Utility**.
+## A path is outside RESOLVE_AI_BRIDGE_ALLOWED_ROOTS
 
-If setup still fails, share the final installer error and your Resolve version. Do not include your token or private client configuration.
+The server's allowlist refused an import, image or render path before contacting Resolve. Use a path inside one of the configured roots, or extend the variable in the MCP server's `env` on purpose.
+
+## Fusion script refused / method not reachable
+
+The hardened Lua worker runs only the bridge's generated Fusion vocabulary and denies some Resolve methods (see docs/HARDENING.md). A refusal from a normal tool means a bridge bug: report the tool and arguments.
 
 ## My AI Says The Bridge Is Offline
 
@@ -180,6 +184,14 @@ Reconstruction is restricted where source timing or effect preservation is uncer
 
 The updated bridge only resets nodes tagged as its own. User-made and older untagged TimeSpeed nodes are preserved because their ownership cannot be determined safely. Inspect/remove the old node manually if appropriate. Reverse mapping is not verified and is refused.
 
+## A Fusion effect is verified but does not show on the Edit page or in the render
+
+Resolve re-reads a clip's Fusion comp into the timeline only after a Fusion undo event. Edits made by script under `Lock()` alone stay invisible on the Edit page and in renders until someone changes something on the Fusion page. This fork wraps every bridge Fusion edit in `StartUndo`/`EndUndo`. For a clip edited by an older version, open it on the Fusion page and nudge any node, or apply the effect again.
+
+## A Fusion effect runs too slow or stops early on a mixed-rate clip
+
+A clip's comp runs at the source frame rate. Effect frames are timeline offsets, so the bridge maps them onto the comp's frame range (`fusion_frame_scale` in the result; 0.5 for a 30 fps clip on a 60 fps timeline). Versions before this fix wrote timeline offsets straight into the comp.
+
 ## A Fusion effect replaced another, or a blur did nothing
 
 Before 1.13.0, each Fusion effect rewired the clip on its own: a new zoom could cut out a blur, a spotlight could cut out a zoom, and a blur with the default name was never connected. Apply any one effect again with 1.13.0 or later: the bridge reconnects every bridge effect it finds (including ones named `AIBridge...` by older versions) in one chain, without moving your own nodes. Check the result with `inspect_fusion`.
@@ -192,7 +204,7 @@ Fusion effect frames count from the clip's first frame. A clip starting at timel
 
 ## Existing client configuration was not updated
 
-Malformed JSON or an unexpected structure is preserved rather than overwritten. Fix the existing configuration, then rerun setup. Successful merges create a timestamped .backup file next to the original.
+Client configurations are changed only with `--configure-clients`. Malformed JSON or an unexpected structure is preserved rather than overwritten. Fix the existing configuration, then rerun setup. Successful merges create a timestamped .backup file next to the original.
 
 ## Unknown outcome, busy worker, or stale context
 

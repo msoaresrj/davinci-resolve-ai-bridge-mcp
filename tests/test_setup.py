@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -162,9 +162,74 @@ class SetupTests(unittest.TestCase):
         self.assertEqual(json.loads((ROOT/'package.json').read_text())['version'],AGENT_VERSION)
         self.assertIn('version = "%s"'%AGENT_VERSION,(ROOT/'pyproject.toml').read_text())
         self.assertIn('VERSION="%s"'%AGENT_VERSION,(ROOT/'agent/lua/rpc.lua').read_text())
-        # One-line installers download the release tag, so they must move with the version.
-        self.assertIn('RELEASE_TAG="v%s"'%AGENT_VERSION,(ROOT/'install.sh').read_text())
-        self.assertIn('$releaseTag = "v%s"'%AGENT_VERSION,(ROOT/'install.ps1').read_text())
+    def test_skills_stay_in_runtime_unless_clients_opted_in(self):
+        claude_skills = self.home / '.claude' / 'skills'
+        claude_skills.mkdir(parents=True)
+        runtime = self.home / 'runtime'
+        with isolated_user_profile(self.home), patch.object(installer, 'HOME', runtime):
+            paths = installer.install_skills()
+            self.assertEqual(paths, [str(runtime / 'skills' / 'resolve-ai-editing' / 'SKILL.md')])
+            self.assertEqual(list(claude_skills.iterdir()), [])
+            paths = installer.install_skills(global_copies=True)
+            self.assertTrue((claude_skills / 'resolve-ai-editing' / 'SKILL.md').is_file())
+
+    def test_default_install_does_not_touch_clients_or_path(self):
+        runtime = self.home / 'runtime'
+        calls = []
+        @contextmanager
+        def fake_runtime(**_kwargs):
+            yield
+        with isolated_user_profile(self.home), patch.object(installer, 'HOME', runtime), \
+                patch.object(installer, 'TOKEN_FILE', runtime / 'token.txt'), \
+                patch.object(installer, 'prepare_runtime', fake_runtime), \
+                patch.object(installer, 'install_menu_scripts', return_value=[]), \
+                patch.object(installer, 'probe_direct_attach', return_value={}), \
+                patch.object(installer, 'auto_configure_clients', side_effect=lambda e: calls.append('clients') or []), \
+                patch.object(installer, 'install_global_launcher', side_effect=lambda: calls.append('launcher') or []), \
+                patch.object(installer.sys, 'argv', ['install.py', '--no-menu']), \
+                redirect_stdout(io.StringIO()):
+            runtime.mkdir()
+            installer.main()
+            self.assertEqual(calls, [])
+            with patch.object(installer.sys, 'argv', ['install.py', '--no-menu', '--configure-clients']):
+                installer.main()
+            self.assertEqual(calls, ['launcher', 'clients'])
+
+    def test_windows_runtime_acl_is_owner_and_system_only(self):
+        windows = Mock(wraps=os)
+        windows.name = 'nt'
+        windows.environ = {'USERNAME': 'marcos', 'USERDOMAIN': 'HOST1'}
+        ran = Mock(return_value=SimpleNamespace(returncode=0, stdout='', stderr=''))
+        with patch.object(installer, 'os', windows), patch.object(installer.subprocess, 'run', ran), \
+                redirect_stdout(io.StringIO()):
+            self.assertTrue(installer.restrict_windows_acl(self.home))
+        folder, children = (call[0][0] for call in ran.call_args_list)
+        self.assertEqual(folder[:3], ['icacls', str(self.home), '/inheritance:r'])
+        self.assertIn('HOST1\\marcos:(OI)(CI)F', folder)
+        self.assertIn('*S-1-5-18:(OI)(CI)F', folder)
+        self.assertNotIn('/T', folder)  # /inheritance:r on files would empty their DACL
+        self.assertEqual(children[:3], ['icacls', str(self.home / '*'), '/reset'])
+        posix = Mock(wraps=os)
+        posix.name = 'posix'
+        with patch.object(installer, 'os', posix), patch.object(installer.subprocess, 'run', ran):
+            self.assertFalse(installer.restrict_windows_acl(self.home))  # POSIX: no-op
+        self.assertEqual(ran.call_count, 2)
+    def test_no_remote_bootstrap(self):
+        # Hardened fork: install only from a local clone, never curl|bash / irm|iex.
+        for name in ('install.sh', 'install.ps1', 'smithery.yaml'):
+            self.assertFalse((ROOT/name).exists(), name)
+    def test_locks_are_exact_and_hash_pinned(self):
+        for name, package in (('requirements.lock', 'mcp'), ('requirements-ffmpeg.lock', 'imageio-ffmpeg')):
+            text = (ROOT/name).read_text()
+            entries = [block for block in text.replace('\\\n', ' ').splitlines()
+                       if block.strip() and not block.lstrip().startswith('#')]
+            self.assertTrue(entries, name)
+            for entry in entries:
+                self.assertRegex(entry, r'^[A-Za-z0-9_.\-]+==\S+', entry)
+                self.assertIn('--hash=sha256:', entry, entry)
+            self.assertTrue(any(e.startswith(package + '==') for e in entries), name)
+        self.assertIn('--require-hashes', installer.pip_locked_install(ROOT/'requirements.lock'))
+        self.assertIn('--only-binary=:all:', installer.pip_locked_install(ROOT/'requirements.lock'))
     def test_required_npm_payload(self):
         package=json.loads((ROOT/'package.json').read_text());self.assertIn('requirements.txt',package['files'])
         self.assertNotIn('react',package.get('dependencies',{}));self.assertNotIn('main',package)

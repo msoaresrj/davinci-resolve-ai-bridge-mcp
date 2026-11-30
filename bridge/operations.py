@@ -223,6 +223,7 @@ FUSION_STAGE_KEY = "ResolveAIBridgeStage"
 FUSION_ROLE_KEY = "ResolveAIBridgeRole"
 FUSION_LUA_KEY = "ResolveAIBridgeLua"
 FUSION_STAGE_ORDER = ("blur", "spotlight", "zoom", "saturation", "color_fx", "speed")
+FUSION_MODIFIER_IDS = frozenset({"BezierSpline", "XYPath", "PolyPath", "CubicSpline", "LUTBezier", "Path"})
 # Names created before stages were tagged: prefix -> (stage kind, role).
 LEGACY_FUSION_PREFIXES = (
     ("AIBridgeBlur_", "blur", "main"),
@@ -236,6 +237,29 @@ LEGACY_FUSION_PREFIXES = (
 LUA_KEY_CHUNK = 2000
 LUA_KEYS_HELPER = ("local function aib_keys(set, first, values) "
                    "for i = 1, #values do set(first + i - 1, values[i]) end end")
+
+
+def _fusion_begin(comp, label):
+    """Open a Fusion undo event, then lock the comp for a bridge edit.
+
+    Resolve only re-reads a clip's comp into the Edit page and render after a
+    Fusion undo event. Edits made under Lock() alone stay invisible there until
+    someone touches the Fusion page (seen on Resolve Free 21.2, Windows).
+    """
+    call(comp, "StartUndo", None, "AI Bridge: " + label)
+    comp.Lock()
+
+
+def _fusion_end(comp):
+    """Unlock, then close the undo event so Resolve picks up the edit."""
+    try:
+        comp.Unlock()
+    finally:
+        call(comp, "EndUndo", None, True)
+
+
+def _round_half_up(value):
+    return int(math.floor(value + 0.5))
 
 
 def _lua_num(value):
@@ -269,6 +293,11 @@ def _fusion_role(tool):
     name = _fusion_name(tool)
     if name == "AIBridgeZoom":
         return "zoom", "main"
+    # Fusion names animation modifiers <tool><input> (e.g. AIBridgeBlur_1XBlurSize,
+    # or a localized input name). They are never chain nodes: skip them before
+    # the untagged legacy-name fallback mistakes one for a stage's main node.
+    if call(tool, "GetAttrs", None, "TOOLS_RegID") in FUSION_MODIFIER_IDS:
+        return None
     for prefix, kind, role in LEGACY_FUSION_PREFIXES:
         tag = name[len(prefix):]
         if name.startswith(prefix) and tag.isalnum():
@@ -451,7 +480,7 @@ def fusion_rebuild(comp, remove=()):
 class FusionEdit:
     """One locked edit of a clip's comp: tag nodes, run Lua, rebuild the bridge chain."""
 
-    def __init__(self, ops, comp, stage):
+    def __init__(self, ops, comp, stage, item=None):
         self.ops = ops
         self.comp = comp
         self.stage = stage
@@ -460,12 +489,66 @@ class FusionEdit:
         self.retired = []
         self.bindings = {}
         self.actions = []
-        value = call(comp, "GetAttrs", None, "COMPN_RenderStart")
+        self.t0 = self._attr(comp, "COMPN_RenderStart", 0.0)
+        self.scale = self._frame_scale(comp, item, self.t0)
+
+    @staticmethod
+    def _attr(comp, name, default):
+        value = call(comp, "GetAttrs", None, name)
         try:
             value = float(value)
-            self.t0 = value if math.isfinite(value) else 0.0
         except (TypeError, ValueError):
-            self.t0 = 0.0
+            return default
+        return value if math.isfinite(value) else default
+
+    @classmethod
+    def _frame_scale(cls, comp, item, t0):
+        """Comp frames per timeline frame of the clip.
+
+        A clip's comp runs at the source rate (a 30 fps clip on a 60 fps timeline
+        spans 150 comp frames for 300 timeline frames). Effect frames arrive as
+        timeline offsets, so map the clip's first and last frames onto the comp's.
+        """
+        duration = int(call(item, "GetDuration", 0) or 0) if item is not None else 0
+        end = cls._attr(comp, "COMPN_RenderEnd", None)
+        if duration <= 1 or end is None or end <= t0:
+            return 1.0
+        scale = (end - t0) / float(duration - 1)
+        return 1.0 if math.isclose(scale, 1.0, abs_tol=1e-9) else scale
+
+    def at(self, clip_frame):
+        """Comp time for a clip offset counted in timeline frames."""
+        return self.t0 + _round_half_up(clip_frame * self.scale)
+
+    def _comp_pairs(self, pairs):
+        """Re-time (timeline offset, value) pairs onto integer comp offsets.
+
+        Dense per-frame samples are resampled per comp frame (linear between
+        samples); sparse keys keep their values at the nearest comp frame.
+        """
+        pairs = sorted(((int(frame), value) for frame, value in pairs), key=lambda pair: pair[0])
+        if self.scale == 1.0 or len(pairs) < 2:
+            return [(_round_half_up(frame * self.scale), value) for frame, value in pairs]
+        if any(b[0] - a[0] != 1 for a, b in zip(pairs, pairs[1:])):
+            keyed = {}
+            for frame, value in pairs:
+                keyed[_round_half_up(frame * self.scale)] = value
+            return sorted(keyed.items())
+        first, last = pairs[0][0], pairs[-1][0]
+        values = [value for _, value in pairs]
+        result = []
+        for offset in range(_round_half_up(first * self.scale), _round_half_up(last * self.scale) + 1):
+            position = min(max(offset / self.scale, first), last) - first
+            index = min(int(math.floor(position)), len(values) - 2)
+            fraction = position - index
+            if fraction <= 1e-9:
+                value = values[index]
+            elif fraction >= 1 - 1e-9:
+                value = values[index + 1]
+            else:
+                value = values[index] + (values[index + 1] - values[index]) * fraction
+            result.append((offset, value))
+        return result
 
     @staticmethod
     def name(tool):
@@ -553,10 +636,12 @@ class FusionEdit:
         return lines
 
     def animate(self, var, input_name, pairs):
+        pairs = self._comp_pairs(pairs)
         self.actions.append(("animate", var, input_name, pairs))
         return ["%s.%s = BezierSpline()" % (var, input_name)] + self._keys("%s.%s" % (var, input_name), pairs)
 
     def animate_point(self, var, input_name, xs, ys):
+        xs, ys = self._comp_pairs(xs), self._comp_pairs(ys)
         self.actions.append(("point", var, input_name, (xs, ys)))
         path = "%s_%s" % (var, input_name.lower())
         lines = ["%s.%s = XYPath()" % (var, input_name),
@@ -650,7 +735,7 @@ class FusionEdit:
 
     def check(self, node, input_name, clip_frame, expected, tolerance=1e-3):
         """Read an animated value back: True/False, or None when the build will not say."""
-        value = call(node, "GetInput", None, input_name, self.t0 + clip_frame)
+        value = call(node, "GetInput", None, input_name, self.at(clip_frame))
         try:
             return abs(float(value) - float(expected)) <= tolerance
         except (TypeError, ValueError):
@@ -1709,8 +1794,8 @@ class ResolveOperations:
             raise OperationError("Zoom values must be greater than 0 (1.0 is original size).")
 
         comp = self._fusion_comp(item, info)
-        comp.Lock()
-        edit = FusionEdit(self, comp, "zoom")
+        _fusion_begin(comp, "animate_zoom")
+        edit = FusionEdit(self, comp, "zoom", item=item)
         try:
             node = edit.node("main", ("Transform",), "AIBridgeZoom")
             lines = [edit.bind("zoom", node)]
@@ -1731,7 +1816,7 @@ class ResolveOperations:
             edit.rollback()
             raise
         finally:
-            comp.Unlock()
+            _fusion_end(comp)
 
         verified = edit.check(node, "Size", end_frame, end_zoom) if lua_ok is not False else False
         result = {
@@ -1746,7 +1831,7 @@ class ResolveOperations:
             "start_frame": start_frame,
             "end_frame": end_frame,
             "frames": "clip offsets (0 = first frame of the clip)",
-            "fusion_start_frame": edit.t0,
+            "fusion_start_frame": edit.t0, "fusion_frame_scale": edit.scale,
             "fusion_chain": chain,
         }
         if lua_ok is False:
@@ -2081,12 +2166,12 @@ class ResolveOperations:
         comp = self._fusion_comp(item, info, create=False)
         if comp is None:
             return {"item": info["id"], "reset": True, "removed": [], "note": "No Fusion composition; nothing to reset."}
-        comp.Lock()
+        _fusion_begin(comp, "reset")
         try:
             keys = [key for key in _fusion_stages(comp) if key.partition(":")[0] == kind]
             chain = fusion_rebuild(comp, remove=keys) if keys else None
         finally:
-            comp.Unlock()
+            _fusion_end(comp)
         return {"item": info["id"], "reset": True, "removed": keys, "fusion_chain": chain,
                 "note": ("Removed the bridge %s nodes; your own Fusion nodes and other bridge effects stay connected." % kind)
                 if keys else "No bridge %s nodes were found; nothing was changed." % kind}
@@ -2173,8 +2258,8 @@ class ResolveOperations:
         end_sat = float(params.get("end_saturation", 0.0))
         easing = str(params.get("easing", "linear")).lower().strip()
         comp = self._fusion_comp(item, info)
-        comp.Lock()
-        edit = FusionEdit(self, comp, "saturation")
+        _fusion_begin(comp, "keyframe_clip_saturation")
+        edit = FusionEdit(self, comp, "saturation", item=item)
         try:
             node = edit.node("main", ("BrightnessContrast",), "AIBridgeSaturation")
             if not edit.has_input(node, "Saturation"):
@@ -2189,12 +2274,12 @@ class ResolveOperations:
             edit.rollback()
             raise
         finally:
-            comp.Unlock()
+            _fusion_end(comp)
         verified = edit.check(node, "Saturation", end_frame, end_sat)
         result = {"item": info["id"], "name": info["name"], "node": edit.name(node),
                   "start_frame": start_frame, "end_frame": end_frame, "frames": "clip offsets",
                   "start_saturation": start_sat, "end_saturation": end_sat, "easing": easing,
-                  "fusion_start_frame": edit.t0, "applied": True, "verified": verified, "fusion_chain": chain}
+                  "fusion_start_frame": edit.t0, "fusion_frame_scale": edit.scale, "applied": True, "verified": verified, "fusion_chain": chain}
         note = self._fusion_summary(verified, lua_ok)
         if note:
             result["note"] = note
@@ -2216,8 +2301,8 @@ class ResolveOperations:
         saturation = float(params.get("saturation", 1.3))
 
         comp = self._fusion_comp(item, info)
-        comp.Lock()
-        edit = FusionEdit(self, comp, "color_fx")
+        _fusion_begin(comp, "animate_color_fx")
+        edit = FusionEdit(self, comp, "color_fx", item=item)
         try:
             node = edit.node("main", ("ColorCorrector",), "AIBridgeColorFX")
 
@@ -2266,12 +2351,12 @@ class ResolveOperations:
             edit.rollback()
             raise
         finally:
-            comp.Unlock()
+            _fusion_end(comp)
         result = {"item": info["id"], "name": info["name"], "node": edit.name(node),
                   "start_frame": start_frame, "end_frame": end_frame, "frames": "clip offsets",
                   "rainbow_cycles": rainbow_cycles, "tint_strength": tint_strength,
                   "flicker_amplitude": flicker_amp, "saturation": saturation,
-                  "fusion_start_frame": edit.t0, "applied": True, "fusion_chain": chain}
+                  "fusion_start_frame": edit.t0, "fusion_frame_scale": edit.scale, "applied": True, "fusion_chain": chain}
         if missing:
             result["not_applied"] = missing
             result["note"] = "This build's ColorCorrector lacks the inputs for: %s. Those parts were skipped." % ", ".join(missing)
@@ -2332,8 +2417,8 @@ class ResolveOperations:
             final_size = blur_size
 
         comp = self._fusion_comp(item, info)
-        comp.Lock()
-        edit = FusionEdit(self, comp, "blur:" + tag)
+        _fusion_begin(comp, "apply_blur_effect")
+        edit = FusionEdit(self, comp, "blur:" + tag, item=item)
         try:
             node = edit.node("main", reg_ids, "AIBridgeBlur_" + tag)
             inputs = [name for name in size_inputs if edit.has_input(node, name)]
@@ -2369,7 +2454,7 @@ class ResolveOperations:
             edit.rollback()
             raise
         finally:
-            comp.Unlock()
+            _fusion_end(comp)
         verified = edit.check(node, inputs[0], end_frame, final_size) if "size" in series else edit.check(node, inputs[0], 0, blur_size)
         result = {
             "item": info["id"],
@@ -2387,7 +2472,7 @@ class ResolveOperations:
             "center": [cx, cy] if has_mask else [0.5, 0.5],
             "dimensions": [w, h] if has_mask else [1.0, 1.0],
             "verified": verified,
-            "fusion_start_frame": edit.t0,
+            "fusion_start_frame": edit.t0, "fusion_frame_scale": edit.scale,
             "fusion_chain": chain,
         }
         result["note"] = self._fusion_summary(verified, lua_ok) or "Applied %s %s blur on %s." % (
@@ -2435,8 +2520,8 @@ class ResolveOperations:
             series = {"w": [(f, r * 2) for f, r in radii], "h": [(f, r * 2) for f, r in radii]}
 
         comp = self._fusion_comp(item, info)
-        comp.Lock()
-        edit = FusionEdit(self, comp, "spotlight:" + tag)
+        _fusion_begin(comp, "apply_spotlight_mask")
+        edit = FusionEdit(self, comp, "spotlight:" + tag, item=item)
         try:
             base = edit.node("base", ("BrightnessContrast",), "AIBridgeSpotlightBase_" + tag)
             gain = edit.node("gain", ("BrightnessContrast",), "AIBridgeSpotlightGain_" + tag)
@@ -2464,7 +2549,7 @@ class ResolveOperations:
             edit.rollback()
             raise
         finally:
-            comp.Unlock()
+            _fusion_end(comp)
         final_w = series["w"][-1][1] if "w" in series else w
         verified = edit.check(mask, "Width", end_frame if series else 0, final_w)
         result = {
@@ -2483,7 +2568,7 @@ class ResolveOperations:
             "end_frame": end_frame if series else None,
             "frames": "clip offsets",
             "verified": verified,
-            "fusion_start_frame": edit.t0,
+            "fusion_start_frame": edit.t0, "fusion_frame_scale": edit.scale,
             "fusion_chain": chain,
         }
         result["note"] = self._fusion_summary(verified, lua_ok) or "Applied spotlight mask to %s." % info["id"]
@@ -2989,7 +3074,7 @@ class ResolveOperations:
         if not comp:
             raise OperationError("Could not access this clip's Fusion composition.")
         owner = "resolve-ai-bridge.change_clip_speed.v1"
-        comp.Lock()
+        _fusion_begin(comp, "change_clip_speed")
         created = False
         node = None
         output_input = None
@@ -3038,7 +3123,7 @@ class ResolveOperations:
                 node.Delete()
             raise
         finally:
-            comp.Unlock()
+            _fusion_end(comp)
         return {"item_id": info["id"], "name": info.get("name"), "method": "fusion_timespeed", "speed": speed,
                 "speed_percent": speed * 100, "reverse": False, "tool": getattr(node, "Name", "ResolveAIBridgeTimeSpeed"),
                 "interpolate_frames": interpolate, "interpolation_set": interpolation_set,

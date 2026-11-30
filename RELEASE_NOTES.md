@@ -1,3 +1,15 @@
+# Unreleased: hardened fork
+
+- Removed remote bootstraps (`install.sh`, `install.ps1`, Smithery, npm publishing), the `youtube-video-inspector` skill and the website.
+- Hash-pinned dependency locks installed with `--require-hashes --only-binary=:all:`.
+- The installer no longer changes AI client configs, user-wide skills or PATH unless `--configure-clients` is passed. On Windows the runtime gets an owner-only ACL.
+- Optional `RESOLVE_AI_BRIDGE_ALLOWED_ROOTS` path allowlist for import/append/add_image/render.
+- Lua worker: Fusion `Execute` accepts only the bridge's generated vocabulary in a minimal environment; dangerous Resolve methods are denied on the generic RPC.
+- `.gitattributes` forces LF (Windows clones broke the shell installer tests).
+- Fix: Fusion effects reported `verified` but did not show on the Edit page or in renders until the Fusion page was touched. Every bridge Fusion edit now runs inside `StartUndo`/`EndUndo`, the event Resolve waits for before re-reading a clip's comp (seen on Free 21.2, Windows).
+- Fix: effect frames on clips whose rate differs from the timeline (e.g. 30 fps on 60 fps) landed past the comp's end, stretching the effect. Timeline offsets are now mapped onto the comp range; results report `fusion_frame_scale`.
+- Fix: bridge splines named after their node (`AIBridgeBlur_<tag><Input>`) were taken for legacy stages and blocked the chain rebuild.
+
 # Release Notes
 
 ## v1.14.5 — Audio cleanup, marker frames, and pinned installers (2026-11-24)

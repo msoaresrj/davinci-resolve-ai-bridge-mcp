@@ -67,7 +67,7 @@ def copy_runtime(runtime_home=None):
         atomic_json(HOME / name, {})
     for source in [HOME / "ResolveConsole.py", * (HOME / "bridge").glob("*.py")]:
         compile(source.read_text(encoding="utf-8"), str(source), "exec")
-    for name in ("operations.py", "server.py", "client.py", "transport.py", "lifecycle.py"):
+    for name in ("operations.py", "server.py", "client.py", "transport.py", "lifecycle.py", "policy.py"):
         if not (HOME / "bridge" / name).is_file():
             fail("Incomplete staged runtime: " + name)
 
@@ -198,6 +198,42 @@ def _stage_runtime(destination, previous, skip, with_ffmpeg):
             print("Could not remove the abandoned staging folder %s: %s" % (stage, exc), file=sys.stderr)
 
 
+def restrict_windows_acl(path):
+    """Windows has no 0700: make the runtime (token, queue) owner-only via an inherited ACL.
+
+    Grants the current user and SYSTEM full control and removes inherited
+    entries (e.g. Users / Authenticated Users on non-profile volumes).
+    No-op elsewhere. Failure is reported, never fatal.
+    """
+    if os.name != "nt":
+        return False
+    user = os.environ.get("USERNAME", "")
+    domain = os.environ.get("USERDOMAIN", "")
+    if not user:
+        print("      Could not determine the Windows user; runtime ACL left unchanged.")
+        return False
+    principal = "%s\\%s" % (domain, user) if domain else user
+    # Only the folder gets explicit, inheritable entries. Children are reset to
+    # inherit them: stripping inheritance from a file whose entries were all
+    # inherited would leave it with an empty DACL (unreadable token).
+    commands = [
+        ["icacls", str(path), "/inheritance:r", "/grant:r", "%s:(OI)(CI)F" % principal,
+         "/grant:r", "*S-1-5-18:(OI)(CI)F", "/C", "/Q"],
+        ["icacls", str(Path(path) / "*"), "/reset", "/T", "/C", "/Q"],
+    ]
+    for command in commands:
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            print("      Could not restrict the runtime ACL: %s" % exc)
+            return False
+        if result.returncode != 0:
+            print("      Could not restrict the runtime ACL: %s" % (result.stderr or result.stdout).strip())
+            return False
+    print("      Runtime folder restricted to %s and SYSTEM." % principal)
+    return True
+
+
 def get_token(rotate=False):
     return replace_token(TOKEN_FILE) if rotate else load_token(TOKEN_FILE)
 
@@ -212,26 +248,23 @@ def install_dependencies(skip=False):
     if skip:
         print("      Dependency install skipped by request.")
         return
-    requirements = ROOT / "requirements.txt"
+    requirements = ROOT / "requirements.lock"
     if not requirements.exists():
-        fail("requirements.txt is missing.")
-    print("[2/5] Installing the MCP dependency...")
-    command = [
-        str(venv_python()),
-        "-m",
-        "pip",
-        "install",
-        "--disable-pip-version-check",
-        "-r",
-        str(requirements),
-    ]
+        fail("requirements.lock is missing.")
+    print("[2/5] Installing the pinned, hash-verified MCP dependency...")
     try:
-        subprocess.run(command, check=True)
+        subprocess.run(pip_locked_install(requirements), check=True)
     except (subprocess.CalledProcessError, OSError) as exc:
         fail(
-            "pip could not install requirements.txt. Check your internet connection and rerun the "
-            "installer.\n%s" % exc
+            "pip could not install requirements.lock. Check your internet connection and rerun the "
+            "installer. A hash mismatch means a downloaded package differs from the reviewed lock.\n%s" % exc
         )
+
+
+def pip_locked_install(lock_file):
+    """Exact versions, every file checked against the lock's SHA-256, wheels only (no build scripts)."""
+    return [str(venv_python()), "-m", "pip", "install", "--disable-pip-version-check",
+            "--require-hashes", "--only-binary=:all:", "--no-deps", "-r", str(lock_file)]
 
 
 def write_configs(token=None):
@@ -286,8 +319,7 @@ def write_configs(token=None):
 
 def install_source_decoder():
     """Optional private FFmpeg binary; the Resolve worker stays standard-library only."""
-    subprocess.run([str(venv_python()), "-m", "pip", "install", "--disable-pip-version-check",
-                    "imageio-ffmpeg>=0.6,<1"], check=True)
+    subprocess.run(pip_locked_install(ROOT / "requirements-ffmpeg.lock"), check=True)
     result = subprocess.run([str(venv_python()), "-c",
                              "import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())"],
                             check=True, capture_output=True, text=True)
@@ -392,12 +424,13 @@ def remove_menu_scripts():
     return removed
 
 
-def install_skills():
+def install_skills(global_copies=False):
+    """Always keep the runtime copy; user-wide AI client folders only on request."""
     source = ROOT / "skills" / "resolve-ai-editing" / "SKILL.md"
     if not source.exists():
         return []
     installed = []
-    target_locations = [
+    target_locations = [] if not global_copies else [
         # Antigravity / Gemini
         Path.home() / ".gemini" / "config" / "skills" / "resolve-ai-editing" / "SKILL.md",
         Path.home() / ".gemini" / "antigravity" / "skills" / "resolve-ai-editing" / "SKILL.md",
@@ -668,6 +701,10 @@ def main():
     parser.add_argument("--no-menu", action="store_true", help="Skip the Workspace > Scripts menu entries")
     parser.add_argument("--with-ffmpeg", action="store_true", help="Install an optional private FFmpeg binary for Free-compatible frame/audio extraction")
     parser.add_argument("--uninstall", action="store_true", help="Remove the installed per-user runtime")
+    parser.add_argument("--configure-clients", action="store_true",
+                        help="Opt in: register the server in every detected AI client's user-wide config, "
+                             "copy the skill into user-wide skill folders and install a PATH launcher. "
+                             "Default: change nothing outside the runtime and Resolve's Scripts menu.")
     args = parser.parse_args()
 
     if args.uninstall:
@@ -684,6 +721,7 @@ def main():
 
     with prepare_runtime(skip=args.skip_deps, with_ffmpeg=args.with_ffmpeg):
         print("[0/5] Activated validated runtime; previous installation retained.")
+        restrict_windows_acl(HOME)
         token = get_token(rotate=args.rotate_token)
         print("[3/5] Writing the authenticated MCP configuration...")
         _entry, _config, claude_line, codex_line = write_configs(token)
@@ -694,21 +732,27 @@ def main():
             print("[4/5] Installed the Workspace > Scripts menu entries.")
         else:
             print("[4/5] Could not install the Workspace > Scripts menu entries. Use the Console fallback below.")
-        skill_paths = install_skills()
-        print("[5/5] Installed the Resolve editing skill in standard skill locations.")
-        launcher_paths = install_global_launcher()
-        if launcher_paths:
-            print("      Installed global CLI launcher at %s" % launcher_paths[0])
-        auto_configured = auto_configure_clients(_entry)
-        if auto_configured:
-            print("      Auto-configured clients: %s" % ", ".join(auto_configured))
+        skill_paths = install_skills(global_copies=args.configure_clients)
+        launcher_paths = []
+        auto_configured = []
+        if args.configure_clients:
+            print("[5/5] Installed the Resolve editing skill in standard skill locations.")
+            launcher_paths = install_global_launcher()
+            if launcher_paths:
+                print("      Installed global CLI launcher at %s" % launcher_paths[0])
+            auto_configured = auto_configure_clients(_entry)
+            if auto_configured:
+                print("      Auto-configured clients: %s" % ", ".join(auto_configured))
+        else:
+            print("[5/5] Left AI client configs, user-wide skills and PATH untouched "
+                  "(use --configure-clients to opt in). Register the server yourself with the lines below.")
 
     direct = probe_direct_attach()
 
     print("\n" + "=" * 72)
     print("INSTALL COMPLETE")
 
-    print("\nSTEP 1  Connect your AI client (Zero manual configuration needed).")
+    print("\nSTEP 1  Connect your AI client.")
     if auto_configured:
         print("        [AUTO-CONFIGURED] Successfully registered with:")
         for client_name in auto_configured:

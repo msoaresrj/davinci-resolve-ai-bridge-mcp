@@ -14,9 +14,9 @@ LUA = unittest.skipUnless(lupa, "install lupa to run generated Fusion Lua")
 
 
 class FusionChainTests(unittest.TestCase):
-    def make(self, user_nodes=(), render_start=0, start=0, end=100):
+    def make(self, user_nodes=(), render_start=0, start=0, end=100, render_end=None):
         clip = Clip(start, end)
-        clip.fusion = Comp(render_start, user_nodes)
+        clip.fusion = Comp(render_start, user_nodes, render_end)
         project = Project([clip])
         return ResolveOperations(lambda: Resolve(project)), clip.fusion, clip.GetUniqueId()
 
@@ -177,7 +177,8 @@ class FusionLuaTests(unittest.TestCase):
     def test_lua_error_is_returned_without_console_access(self):
         op, comp, _ = self.make()
         with self.assertRaisesRegex(OperationError, "fixture failure"):
-            FusionEdit(op, comp, "test").lua(["error('fixture failure')"])
+            # Arbitrary Lua such as error(...) is outside rpc.lua's grammar; fail at runtime instead.
+            FusionEdit(op, comp, "test").lua(['assert(missing_tool, "fixture failure")'])
 
     def test_zoom_keys_land_on_clip_frames(self):
         op, comp, item = self.make(render_start=1000, start=500, end=600)
@@ -189,6 +190,17 @@ class FusionLuaTests(unittest.TestCase):
         self.assertAlmostEqual(zoom.GetInput("Size", 1010), 1.0)
         self.assertAlmostEqual(zoom.GetInput("Size", 1015), 1.5)
         self.assertEqual(sorted(zoom.inputs["Size"].keys)[0], 1010.0)
+
+    def test_slow_comp_keys_pass_the_rpc_grammar(self):
+        # 30 fps clip on a 60 fps timeline: resampled keys still use the aib_keys shape.
+        op, comp, item = self.make(render_start=1000, start=0, end=300, render_end=1149)
+        result = op._op_animate_zoom({"item_id": item, "start_zoom": 1, "end_zoom": 2, "easing": "linear",
+                                      "target_center_x": 0.3})
+        zoom = comp.FindTool("AIBridgeZoom")
+        self.assertTrue(result["keyframes_verified"], getattr(comp, "last_error", ""))
+        keys = sorted(zoom.inputs["Size"].keys)
+        self.assertEqual((keys[0], keys[-1], len(keys)), (1000.0, 1149.0, 150))
+        self.assertAlmostEqual(zoom.GetInput("Center", 1149)[0], 0.3)
 
     def test_center_path_and_static_reset(self):
         op, comp, item = self.make()
@@ -270,6 +282,61 @@ class FusionNativeTests(unittest.TestCase):
                 op._op_animate_zoom({"item_id": item, "end_zoom": 1.3})
         self.assertEqual(comp.chain(), ["Glow1", "MediaIn1"])
         self.assertIsNone(comp.FindTool("AIBridgeZoom"))
+
+
+class FusionSyncTests(unittest.TestCase):
+    """Resolve picks up API comp edits only after an undo event; comps run at source rate."""
+    make = FusionChainTests.make
+
+    def native(self, **kwargs):
+        op, comp, item = self.make(**kwargs)
+        op.transport = "console"  # native API path: runs without lupa
+        return op, comp, item
+
+    def test_every_effect_is_wrapped_in_an_undo_event(self):
+        op, comp, item = self.native()
+        for apply in (lambda: op._op_animate_zoom({"item_id": item, "end_zoom": 1.3, "end_frame": 30}),
+                      lambda: op._op_apply_blur_effect({"item_id": item}),
+                      lambda: op._op_apply_spotlight_mask({"item_id": item}),
+                      lambda: op._op_keyframe_clip_saturation({"item_id": item}),
+                      lambda: op._op_animate_color_fx({"item_id": item}),
+                      lambda: op._op_apply_blur_effect({"item_id": item, "reset": True})):
+            comp.events = []
+            apply()
+            self.assertEqual(comp.events, ["StartUndo", "Lock", "Unlock", "EndUndo"])
+        self.assertEqual((comp.locks, comp.undo_depth), (0, 0))
+
+    def test_undo_event_closes_when_an_edit_fails(self):
+        op, comp, item = self.native()
+        with self.assertRaises(OperationError):
+            op._op_apply_blur_effect({"item_id": item, "blur_type": "mosaic"})
+        self.assertEqual(comp.events, ["StartUndo", "Lock", "Unlock", "EndUndo"])
+        self.assertEqual((comp.locks, comp.undo_depth), (0, 0))
+
+    def test_timeline_frames_map_onto_a_slower_comp(self):
+        # 30 fps clip on a 60 fps timeline: 300 timeline frames, comp 0..149.
+        op, comp, item = self.native(start=0, end=300, render_end=149)
+        result = op._op_animate_zoom({"item_id": item, "start_zoom": 1, "end_zoom": 2, "easing": "linear"})
+        zoom = comp.FindTool("AIBridgeZoom")
+        self.assertTrue(result["keyframes_verified"])
+        self.assertAlmostEqual(result["fusion_frame_scale"], 149 / 299.0)
+        keys = sorted(zoom.inputs["Size"].keys)
+        self.assertEqual((keys[0], keys[-1], len(keys)), (0.0, 149.0, 150))
+        self.assertAlmostEqual(zoom.GetInput("Size", 149), 2.0)
+        self.assertAlmostEqual(zoom.GetInput("Size", 75), 1 + 75 * 299 / 149.0 / 299, places=3)
+
+    def test_same_rate_comp_keeps_one_key_per_frame(self):
+        op, comp, item = self.native(start=0, end=100, render_end=99)
+        result = op._op_animate_zoom({"item_id": item, "start_zoom": 1, "end_zoom": 2, "end_frame": 40, "easing": "linear"})
+        self.assertEqual(result["fusion_frame_scale"], 1.0)
+        self.assertEqual(sorted(comp.FindTool("AIBridgeZoom").inputs["Size"].keys), [float(f) for f in range(41)])
+
+    def test_sparse_keys_snap_to_comp_frames(self):
+        op, comp, _ = self.make(start=0, end=300, render_end=149)
+        edit = FusionEdit(op, comp, "test")
+        edit.scale = 149 / 299.0
+        self.assertEqual(edit._comp_pairs([(0, 0.0), (100, 1.0), (299, 2.0)]), [(0, 0.0), (50, 1.0), (149, 2.0)])
+        self.assertEqual(edit.at(299), 149)
 
 
 if __name__ == "__main__":

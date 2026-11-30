@@ -260,6 +260,83 @@ function Ops:decode(value)
   return value
 end
 
+-- Hardening (fork): methods operations.py never uses that would let a token
+-- holder run code, reach the Fusion app, or destroy/export data outside the
+-- edit. tests/test_lua_hardening.py proves operations.py calls none of them.
+M.DENIED_METHODS = {
+  Fusion = true, RunScript = true, Execute = true, Quit = true, DoAction = true,
+  DeleteProject = true, ArchiveProject = true, RestoreProject = true,
+  ImportProject = true, ExportProject = true, SetCurrentDatabase = true,
+  CreateProject = true, LoadProject = true, CloseProject = true,
+  DeleteAllRenderJobs = true, ImportRenderPreset = true, ExportRenderPreset = true,
+  ImportLayoutPreset = true, ExportLayoutPreset = true, DeleteLayoutPreset = true,
+  SaveLayoutPreset = true, UpdateLayoutPreset = true, LoadLayoutPreset = true,
+  ImportBurnInPreset = true, ExportBurnInPreset = true,
+  ImportTimelineFromFile = true, ImportFolderFromFile = true, Export = true,
+  ExportStills = true, ExportLUT = true, ImportFusionComp = true, ExportFusionComp = true,
+  SetPrefs = true, SetPref = true, Save = true, SaveAs = true, Load = true,
+}
+
+-- The Fusion Lua that operations.py generates uses a closed vocabulary
+-- (bind/static/connect/animate/keys). Accept only lines of those shapes, then
+-- run them with a minimal environment: no os, io, load*, require, debug, bmd
+-- or app objects, and no method call outside FindTool/ConnectInput/
+-- GetConnectedOutput/GetTool/SetData, so comp:Execute cannot be reached.
+local ID = "[%a_][%w_]*"
+local STR = '"[^"\\]*"'
+local NUM = "%-?[%d%.]+[eE]?[%+%-]?%d*"
+local FUSION_LINES = {
+  "^local aib_ok, aib_error = pcall%(function%(%)$",
+  "^local function aib_keys%(set, first, values%) for i = 1, #values do set%(first %+ i %- 1, values%[i%]%) end end$",
+  "^local " .. ID .. " = comp:FindTool%(" .. STR .. "%)$",
+  "^assert%(" .. ID .. ", " .. STR .. "%)$",
+  "^" .. ID .. ":ConnectInput%(" .. STR .. ", " .. ID .. "%)$",
+  "^" .. ID .. "%." .. ID .. " = " .. NUM .. "$",
+  "^" .. ID .. "%." .. ID .. " = {" .. NUM .. ", " .. NUM .. "}$",
+  "^" .. ID .. "%." .. ID .. " = BezierSpline%(%)$",
+  "^" .. ID .. "%." .. ID .. " = XYPath%(%)$",
+  "^local " .. ID .. " = " .. ID .. "%." .. ID .. ":GetConnectedOutput%(%):GetTool%(%)$",
+  "^end%)$",
+  "^if not aib_ok then comp:SetData%(" .. STR .. ", tostring%(aib_error%)%); return end$",
+  "^comp:SetData%(" .. STR .. ", " .. STR .. "%)$",
+}
+local KEYS_LINE = "^aib_keys%(function%(t, x%) " .. ID .. "%." .. ID .. "%[t%] = x end, " .. NUM ..
+  ", %(function%(%) return {([^}]*)} end%)%(%)%)$"
+
+function M.validate_fusion_script(source)
+  if type(source) ~= "string" or source == "" then return false, "empty Fusion script" end
+  if source:find("[%z\1-\9\11-\31\127]") then return false, "control characters are not allowed" end
+  local number = 0
+  for line in (source .. "\n"):gmatch("(.-)\n") do
+    number = number + 1
+    local accepted = false
+    local values = line:match(KEYS_LINE)
+    if values then
+      accepted = true
+      for item in (values .. ","):gmatch("(.-),") do
+        if not item:match("^" .. NUM .. "$") then accepted = false; break end
+      end
+    else
+      for _, pattern in ipairs(FUSION_LINES) do
+        if line:match(pattern) then accepted = true; break end
+      end
+    end
+    if not accepted then
+      return false, "line " .. number .. " is outside the bridge's Fusion vocabulary"
+    end
+  end
+  return true
+end
+
+function M.fusion_environment(target)
+  return {
+    comp = target, composition = target,
+    BezierSpline = function(...) return target:BezierSpline(...) end,
+    XYPath = function(...) return target:XYPath(...) end,
+    pcall = pcall, assert = assert, tostring = tostring,
+  }
+end
+
 function Ops:op_call(arguments)
   local method = arguments.method
   if type(method) ~= "string" or method == "" then error(op_error("invalid_arguments", "method must be a non-empty string"), 0) end
@@ -285,17 +362,17 @@ function Ops:op_call(arguments)
     if n ~= 1 or type(args[1]) ~= "string" then
       error(op_error("invalid_arguments", "Fusion Execute requires one Lua string"), 0)
     end
+    local valid, reason = M.validate_fusion_script(args[1])
+    if not valid then error(op_error("method_not_allowed", "Fusion script refused: " .. reason), 0) end
     local chunk, compile_error = loadstring(args[1], "bridge Fusion")
     if not chunk then error(op_error("invalid_arguments", tostring(compile_error)), 0) end
-    local env = setmetatable({
-      comp = target, composition = target,
-      BezierSpline = function(...) return target:BezierSpline(...) end,
-      XYPath = function(...) return target:XYPath(...) end,
-    }, { __index = _G })
-    setfenv(chunk, env)
+    setfenv(chunk, M.fusion_environment(target))
     local ok, value = pcall(chunk)
     if not ok then error(op_error("resolve_raised", tostring(value)), 0) end
     return self:encoded(value, self:shape_of(target_key) .. "." .. method)
+  end
+  if M.DENIED_METHODS[method] then
+    error(op_error("method_not_allowed", "'" .. method .. "' is not reachable through the bridge"), 0)
   end
   local result, err = invoke(target, method, args, n)
   if err then error(err, 0) end

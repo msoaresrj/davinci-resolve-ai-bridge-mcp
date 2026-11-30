@@ -15,6 +15,28 @@ except ImportError:
     except ImportError:  # optional
         lupa = None
 
+from pathlib import Path as _Path
+
+# Every script the bridge generates must pass the hardened rpc.lua grammar
+# (the same check the Lua worker applies before running it inside Resolve).
+VALIDATED_SCRIPTS = []
+_validator = None
+
+
+def validate_with_rpc(script):
+    """Return (ok, reason) from rpc.lua's validate_fusion_script, or None without lupa."""
+    global _validator
+    if lupa is None:
+        return None
+    if _validator is None:
+        runtime = lupa.LuaRuntime(unpack_returned_tuples=True)
+        source = (_Path(__file__).resolve().parents[1] / "agent" / "lua" / "rpc.lua").read_text(encoding="utf-8")
+        runtime.globals().require = lambda name: runtime.table()
+        _validator = runtime.execute(source).validate_fusion_script
+    result = _validator(script)  # Lua returns `true` alone, or `false, reason`
+    ok, reason = result if isinstance(result, tuple) else (result, None)
+    return bool(ok), reason
+
 INPUTS = {
     "MediaIn": (),
     "MediaOut": ("Input",),
@@ -30,6 +52,7 @@ INPUTS = {
     "Glow": ("Input", "Glow", "EffectMask"),
     "TimeSpeed": ("Input", "Speed"),
     "XYPath": ("X", "Y"),
+    "BezierSpline": (),
 }
 DEFAULTS = {"Size": 1.0, "Center": (0.5, 0.5), "Gain": 1.0, "Saturation": 1.0, "Width": 0.5, "Height": 0.5}
 
@@ -161,9 +184,11 @@ class Tool:
 
 
 class Comp:
-    def __init__(self, render_start=0, user_nodes=()):
+    def __init__(self, render_start=0, user_nodes=(), render_end=None):
         self.tools, self.data, self.scripts, self.locks = [], {}, [], 0
+        self.events, self.undo_depth = [], 0
         self.render_start = render_start
+        self.render_end = render_end
         self.time = render_start
         self.counts = {}
         self.fail_lua = False
@@ -192,6 +217,8 @@ class Comp:
 
     def GetAttrs(self, key=None):
         attrs = {"COMPN_RenderStart": float(self.render_start)}
+        if self.render_end is not None:
+            attrs["COMPN_RenderEnd"] = float(self.render_end)
         return attrs.get(key) if key else attrs
 
     def SetData(self, key, value):
@@ -201,13 +228,29 @@ class Comp:
         return self.data.get(key)
 
     def Lock(self):
+        self.events.append("Lock")
         self.locks += 1
 
     def Unlock(self):
+        self.events.append("Unlock")
         self.locks -= 1
+
+    def StartUndo(self, name):
+        # Resolve re-reads a clip's comp into Edit/render only after an undo event.
+        self.events.append("StartUndo")
+        self.undo_depth += 1
+
+    def EndUndo(self, keep):
+        self.events.append("EndUndo")
+        self.undo_depth -= 1
 
     def Execute(self, script):
         self.scripts.append(script)
+        verdict = validate_with_rpc(script)
+        if verdict is not None:
+            if not verdict[0]:
+                raise AssertionError("rpc.lua would refuse this generated script: %s\n%s" % (verdict[1], script))
+            VALIDATED_SCRIPTS.append(script)
         if self.fail_lua:
             return None
         if lupa is None:
@@ -258,6 +301,12 @@ class Sim:
     def animate(self, tool, name):
         inp = self.input(tool, name)
         inp.keys, inp.path, inp.source = {}, None, None
+        # Like Fusion: animating an input adds a BezierSpline modifier named
+        # <tool><input> (localized input names in non-English UIs).
+        spline_name = tool.Name + name
+        if self.comp.FindTool(spline_name) is None:
+            spline = Tool(self.comp, "BezierSpline", spline_name)
+            self.comp.tools.append(spline)
 
     def xypath(self, tool, name):
         inp = self.input(tool, name)
